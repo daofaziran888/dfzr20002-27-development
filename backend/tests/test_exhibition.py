@@ -99,7 +99,7 @@ class TestDAGValidation(unittest.TestCase):
         """拓扑排序应正确。"""
         nodes = self.store.rows("construction")
         order = exhibition.build_dag_order(nodes)
-        expected_order = ["基础结构搭建", "强弱电布线", "饰面安装", "灯光影音联调", "安全复查"]
+        expected_order = ["基础结构搭建", "强弱电布线", "饰面安装", "灯光影音联调", "地板铺装", "安全复查"]
         self.assertEqual(order, expected_order, f"拓扑排序期待 {expected_order} 实际 {order}")
 
     def test_no_cycle_in_valid_dag(self):
@@ -163,19 +163,22 @@ class TestHandoverValidation(unittest.TestCase):
 
     def test_handover_allowed_when_all_signed(self):
         """全部验收签收后交场应通过。"""
-        # 先将所有BOOT-A01验收项签收
-        for cid in [1, 2, 3, 4]:
+        # 先将所有BOOT-A01未签收的验收项签收
+        booth_items = self.store.booth_checklist("BOOT-A01")
+        unsigned_ids = [
+            int(item["id"]) for item in booth_items if item.get("status") != "已确认"
+        ]
+        for cid in unsigned_ids:
             item = self.store.find("checklist", cid)
-            if item:
-                item["status"] = "已确认"
-                item["pending"] = False
+            item["status"] = "已确认"
+            item["pending"] = False
         result = exhibition.validate_handover(1)
         self.assertTrue(result["ok"], f"全部签收应交场通过: {result.get('reason')}")
         # 恢复数据
-        item4 = self.store.find("checklist", 4)
-        if item4:
-            item4["status"] = "待确认"
-            item4["pending"] = True
+        for cid in unsigned_ids:
+            item = self.store.find("checklist", cid)
+            item["status"] = "待确认"
+            item["pending"] = True
 
 
 class TestIdempotency(unittest.TestCase):

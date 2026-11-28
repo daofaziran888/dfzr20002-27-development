@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections import deque
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.store import store
@@ -679,6 +681,392 @@ def cross_module_snapshot(booth_no: str) -> dict[str, Any]:
             checklists, change_orders, handovers, incidents
         ] if v),
     }
+
+
+# ---------- 施工延期与验收改约 ----------
+
+_SLOT_PATTERN = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$")
+_DURATION_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*(小时|分钟|h|min)", re.IGNORECASE)
+
+
+def parse_delay_minutes(duration_text: str) -> int:
+    """把「2小时/30分钟」这类延期时长解析为分钟数。"""
+    match = _DURATION_PATTERN.search(str(duration_text))
+    if not match:
+        raise ValueError(f"延期时长「{duration_text}」无法解析，示例：2小时、30分钟")
+    value = float(match.group(1))
+    unit = match.group(2).lower()
+    if unit in ("分钟", "min"):
+        return int(round(value))
+    return int(round(value * 60))
+
+
+def shift_inspection_slot(slot_text: str, delta_minutes: int) -> str:
+    """将「2026-09-19 09:00-12:00」整体平移 delta 分钟，返回新时段字符串。"""
+    match = _SLOT_PATTERN.match(str(slot_text).strip())
+    if not match:
+        raise ValueError(f"现场检查时段「{slot_text}」格式无法解析，示例：2026-09-19 09:00-12:00")
+    date_part, start_part, end_part = match.groups()
+    start = datetime.strptime(f"{date_part} {start_part}", "%Y-%m-%d %H:%M")
+    end = datetime.strptime(f"{date_part} {end_part}", "%Y-%m-%d %H:%M")
+    delta = timedelta(minutes=delta_minutes)
+    new_start, new_end = start + delta, end + delta
+    return f"{new_start:%Y-%m-%d %H:%M}-{new_end:%H:%M}"
+
+
+def find_construction_node(node_name: str) -> dict[str, Any] | None:
+    """按节点名称查找进度节点。"""
+    for node in store.rows("construction"):
+        if str(node.get("节点名称", "")) == node_name:
+            return node
+    return None
+
+
+def successor_nodes(node_name: str) -> list[str]:
+    """返回前置 DAG 中指定节点的全部后继节点（含传递后继）。"""
+    nodes = store.rows("construction")
+    successors: dict[str, list[str]] = {}
+    for node in nodes:
+        name = str(node.get("节点名称", ""))
+        pred_text = str(node.get("前置节点", "")).strip()
+        for pred in [p.strip() for p in pred_text.split(",") if p.strip()]:
+            successors.setdefault(pred, []).append(name)
+
+    result: list[str] = []
+    queue: deque[str] = deque(successors.get(node_name, []))
+    seen: set[str] = set()
+    while queue:
+        current = queue.popleft()
+        if current in seen:
+            continue
+        seen.add(current)
+        result.append(current)
+        queue.extend(successors.get(current, []))
+    return result
+
+
+def _find_delay_notice_by_no(notice_no: str) -> dict[str, Any] | None:
+    for notice in store.rows("delay_notice"):
+        if str(notice.get("通知编号", "")) == notice_no:
+            return notice
+    return None
+
+
+def submit_delay_notice(notice_id: int) -> dict[str, Any]:
+    """提报施工延期：以延期节点和原验收预约出具改约回执，重新发放现场检查时段。
+
+    改约只影响：
+    1. 验收项关联节点为延期节点本身或其 DAG 后继的预约部位（以前置完工为前提）；
+    2. 已完成（已签收）的独立验收继续有效，不进入新预约；
+    3. 不依赖延期节点的独立检查部位保留在原预约，带班仍可凭原预约签到检查。
+    同一延期通知重投直接返回首次结果，不会多创建一次预约。
+    """
+    notice = store.find("delay_notice", notice_id)
+    if notice is None:
+        return {"ok": False, "reason": f"延期通知 {notice_id} 不存在"}
+
+    notice_no = str(notice.get("通知编号", ""))
+
+    # 幂等：同一通知编号已经出具过回执，重投不再创建任何预约
+    existing_receipts = [
+        row for row in store.rows("reschedule_receipt")
+        if str(row.get("通知编号", "")) == notice_no
+    ]
+    if existing_receipts:
+        existing_new = [
+            store.find("acceptance_appointment", int(r.get("新预约ID", 0)))
+            for r in existing_receipts
+        ]
+        return {
+            "ok": True,
+            "idempotent": True,
+            "reason": f"延期通知 {notice_no} 已处理过，重复提报不再创建新预约",
+            "notice": notice,
+            "receipts": existing_receipts,
+            "new_appointments": [a for a in existing_new if a is not None],
+        }
+
+    node_name = str(notice.get("延期节点", "")).strip()
+    node = find_construction_node(node_name)
+    if node is None:
+        return {"ok": False, "reason": f"延期节点「{node_name}」在搭建进度中不存在"}
+
+    booth_no = str(notice.get("所属展位", "")).strip()
+    delta_minutes = parse_delay_minutes(str(notice.get("延期时长", "0")))
+    affected_nodes = set([node_name, *successor_nodes(node_name)])
+
+    # 标记延期节点异常（进度仍按前置关系推进，不改变 DAG 结构）
+    node["abnormal"] = True
+    store.event_log.record(
+        module="construction",
+        entry_id=int(node.get("id", 0)),
+        action="施工延期标记",
+        after=copy.deepcopy(node),
+        extra={"booth_no": booth_no, "node_name": node_name,
+               "delay_minutes": delta_minutes, "notice_no": notice_no},
+    )
+
+    receipts: list[dict[str, Any]] = []
+    new_appointments: list[dict[str, Any]] = []
+    appointment_summaries: list[dict[str, Any]] = []
+
+    active_status = ("已排定", "部分改约")
+    appointments = [
+        apt for apt in store.rows("acceptance_appointment")
+        if apt.get("status") in active_status
+        and (not booth_no or str(apt.get("所属展位", "")) == booth_no)
+    ]
+
+    for appointment in appointments:
+        moved: list[dict[str, Any]] = []
+        retained: list[dict[str, Any]] = []
+        unaffected: list[dict[str, Any]] = []
+
+        for checklist_id in list(appointment.get("验收项清单", [])):
+            item = store.find("checklist", int(checklist_id))
+            if item is None:
+                continue
+            item_brief = {"checklist_id": int(item.get("id", 0)),
+                          "item": item.get("验收条目", ""),
+                          "关联节点": item.get("关联节点", "")}
+            if item.get("status") == "已确认":
+                # 已完成的独立验收继续有效，改约不动它
+                unaffected.append(item_brief)
+                continue
+            item_node = str(item.get("关联节点", "")).strip()
+            if item_node and item_node in affected_nodes:
+                moved.append(item_brief)
+            else:
+                # 无关联节点（独立部位）或关联节点不在延期影响范围内，原预约继续可检
+                retained.append(item_brief)
+
+        if not moved:
+            appointment_summaries.append({
+                "appointment_id": appointment.get("id"),
+                "appointment_no": appointment.get("预约编号", ""),
+                "moved": [], "retained": [b["item"] for b in retained],
+                "unaffected": [b["item"] for b in unaffected],
+                "new_appointment_id": None,
+            })
+            continue
+
+        old_slot = str(appointment.get("现场检查时段", ""))
+        new_slot = shift_inspection_slot(old_slot, delta_minutes)
+
+        # 新预约只承接需要以前置完工为前提的转约部位，按关联节点重新发放检查时段
+        new_appointment = {
+            "id": store.next_id("acceptance_appointment"),
+            "status": "已排定",
+            "pending": True,
+            "abnormal": False,
+            "预约编号": f"APPT-R{notice_no.replace('DELAY-', '')}-{appointment.get('id')}",
+            "所属展位": appointment.get("所属展位", ""),
+            "现场检查时段": new_slot,
+            "验收项清单": [b["checklist_id"] for b in moved],
+            "检查人员": list(appointment.get("检查人员", [])),
+            "带班": appointment.get("带班", ""),
+            "关联节点": node_name,
+            "来源预约": appointment.get("id"),
+            "改约批次": notice_no,
+            "签到状态": "未签到",
+            "签到时间": "",
+            "保留验收项": [],
+            "转约验收项": [b["checklist_id"] for b in moved],
+            "完成验收项": [],
+            "登记编号": "",
+            "负责人": appointment.get("负责人", ""),
+            "生效版本": "v1.0",
+            "备注说明": f"延期通知 {notice_no} 触发的改约预约，源自 {appointment.get('预约编号', '')}",
+        }
+        new_appointment["登记编号"] = f"APPT-{new_appointment['id']:04d}"
+        store.rows("acceptance_appointment").append(new_appointment)
+
+        # 原预约：保留独立部位，转约部位移出；全部转走则原预约关闭
+        existing_moved = set(appointment.get("转约验收项", []))
+        existing_moved.update(b["checklist_id"] for b in moved)
+        appointment["转约验收项"] = sorted(existing_moved)
+        retained_ids = set(appointment.get("保留验收项", []))
+        retained_ids.update(b["checklist_id"] for b in retained)
+        appointment["保留验收项"] = sorted(retained_ids)
+        appointment["abnormal"] = True
+        appointment["status"] = "部分改约" if retained else "已全部改约"
+        appointment["pending"] = bool(retained)
+
+        receipt = {
+            "id": store.next_id("reschedule_receipt"),
+            "status": "已出具",
+            "pending": False,
+            "abnormal": False,
+            "回执编号": f"RECP-{notice_no.replace('DELAY-', '')}-{appointment.get('id')}",
+            "通知编号": notice_no,
+            "延期节点": node_name,
+            "所属展位": booth_no,
+            "原预约ID": appointment.get("id"),
+            "原预约编号": appointment.get("预约编号", ""),
+            "新预约ID": new_appointment["id"],
+            "新预约编号": new_appointment["预约编号"],
+            "原检查时段": old_slot,
+            "新检查时段": new_slot,
+            "保留验收项": retained,
+            "转约验收项": moved,
+            "不受影响验收项": unaffected,
+            "登记编号": "",
+            "负责人": notice.get("负责人", ""),
+            "生效版本": "v1.0",
+            "备注说明": f"延期 {notice.get('延期时长', '')}，仅影响节点 {node_name} 及其后继关联部位",
+        }
+        receipt["登记编号"] = f"RECP-{receipt['id']:04d}"
+        store.rows("reschedule_receipt").append(receipt)
+        receipts.append(receipt)
+        new_appointments.append(new_appointment)
+        appointment_summaries.append({
+            "appointment_id": appointment.get("id"),
+            "appointment_no": appointment.get("预约编号", ""),
+            "moved": [b["item"] for b in moved],
+            "retained": [b["item"] for b in retained],
+            "unaffected": [b["item"] for b in unaffected],
+            "new_appointment_id": new_appointment["id"],
+            "new_slot": new_slot,
+        })
+
+    before_state = copy.deepcopy(notice)
+    notice["处理状态"] = "已改约"
+    notice["status"] = "已改约"
+    notice["pending"] = False
+    store.event_log.record(
+        module="delay_notice",
+        entry_id=notice_id,
+        action="提报延期-验收改约",
+        before=before_state,
+        after=copy.deepcopy(notice),
+        extra={
+            "booth_no": booth_no,
+            "node_name": node_name,
+            "affected_nodes": sorted(affected_nodes),
+            "receipt_count": len(receipts),
+            "new_appointment_ids": [a["id"] for a in new_appointments],
+            "idempotency_key": notice_no,
+        },
+    )
+    store.rebuild_indices()
+
+    return {
+        "ok": True,
+        "idempotent": False,
+        "reason": f"延期通知 {notice_no} 已处理：{len(receipts)} 张改约回执、{len(new_appointments)} 个新检查时段",
+        "notice": notice,
+        "affected_nodes": sorted(affected_nodes),
+        "receipts": receipts,
+        "new_appointments": new_appointments,
+        "appointment_summaries": appointment_summaries,
+    }
+
+
+def appointment_detail(appointment_id: int) -> dict[str, Any]:
+    """带班视角：原预约状态、还能做哪些检查、哪些要重新约、新时段在哪里。"""
+    appointment = store.find("acceptance_appointment", appointment_id)
+    if appointment is None:
+        return {"ok": False, "reason": f"验收预约 {appointment_id} 不存在"}
+
+    moved_ids = set(appointment.get("转约验收项", []))
+    executable: list[dict[str, Any]] = []
+    reschedule_items: list[dict[str, Any]] = []
+    completed_items: list[dict[str, Any]] = []
+
+    for checklist_id in appointment.get("验收项清单", []):
+        item = store.find("checklist", int(checklist_id))
+        if item is None:
+            continue
+        brief = {
+            "checklist_id": int(item.get("id", 0)),
+            "item": item.get("验收条目", ""),
+            "standard": item.get("验收标准", ""),
+            "关联节点": item.get("关联节点", ""),
+            "status": item.get("status", ""),
+        }
+        if item.get("status") == "已确认" or int(checklist_id) in appointment.get("完成验收项", []):
+            completed_items.append(brief)
+        elif int(checklist_id) in moved_ids:
+            reschedule_items.append(brief)
+        else:
+            executable.append(brief)
+
+    # 反查转约部位对应的新时段
+    rescheduled_to: list[dict[str, Any]] = []
+    for new_appt in store.rows("acceptance_appointment"):
+        if new_appt.get("来源预约") == appointment_id:
+            rescheduled_to.append({
+                "appointment_id": new_appt.get("id"),
+                "appointment_no": new_appt.get("预约编号", ""),
+                "slot": new_appt.get("现场检查时段", ""),
+                "items": list(new_appt.get("验收项清单", [])),
+                "batch": new_appt.get("改约批次", ""),
+            })
+
+    can_check_in = appointment.get("status") != "已全部改约" and appointment.get("签到状态") != "已签到"
+    return {
+        "ok": True,
+        "appointment": appointment,
+        "appointment_status": appointment.get("status", ""),
+        "signin_status": appointment.get("签到状态", ""),
+        "slot": appointment.get("现场检查时段", ""),
+        "inspectors": appointment.get("检查人员", []),
+        "executable_items": executable,
+        "reschedule_items": reschedule_items,
+        "completed_items": completed_items,
+        "rescheduled_to": rescheduled_to,
+        "can_check_in": can_check_in,
+        "can_inspect_now": len(executable) > 0 and appointment.get("status") != "已全部改约",
+    }
+
+
+def complete_appointment_item(appointment_id: int, checklist_id: int) -> dict[str, Any]:
+    """带班在原预约上完成一个保留检查部位的现场验收并签收。"""
+    appointment = store.find("acceptance_appointment", appointment_id)
+    if appointment is None:
+        return {"ok": False, "reason": f"验收预约 {appointment_id} 不存在"}
+    if checklist_id not in appointment.get("验收项清单", []):
+        return {"ok": False, "reason": f"验收项 {checklist_id} 不属于预约 {appointment.get('预约编号', '')}"}
+    if checklist_id in appointment.get("转约验收项", []):
+        return {"ok": False, "reason": "该检查部位已转至新时段，需在改约预约中验收"}
+
+    item = store.find("checklist", checklist_id)
+    if item is None:
+        return {"ok": False, "reason": f"验收项 {checklist_id} 不存在"}
+
+    before_state = copy.deepcopy(item)
+    item["status"] = "已确认"
+    item["pending"] = False
+    store.event_log.record(
+        module="checklist",
+        entry_id=checklist_id,
+        action="现场验收签收",
+        before=before_state,
+        after=copy.deepcopy(item),
+        extra={"booth_no": appointment.get("所属展位", ""),
+               "appointment_no": appointment.get("预约编号", "")},
+    )
+
+    done = set(appointment.get("完成验收项", []))
+    done.add(checklist_id)
+    appointment["完成验收项"] = sorted(done)
+    outstanding = [
+        cid for cid in appointment.get("验收项清单", [])
+        if cid not in done and cid not in appointment.get("转约验收项", [])
+    ]
+    if not outstanding:
+        appointment["status"] = "已完成"
+        appointment["pending"] = False
+    store.event_log.record(
+        module="acceptance_appointment",
+        entry_id=appointment_id,
+        action="检查部位完成",
+        after=copy.deepcopy(appointment),
+        extra={"booth_no": appointment.get("所属展位", ""), "checklist_id": checklist_id},
+    )
+    store.rebuild_indices()
+    return {"ok": True, "reason": f"验收项「{item.get('验收条目', '')}」已现场签收",
+            "appointment": appointment, "item": item}
 
 
 # ---------- 配额综合视图 ----------

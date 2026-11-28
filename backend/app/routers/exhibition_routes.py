@@ -1,9 +1,10 @@
-"""跨模块会展引擎路由：执行历史、进度推进、配额视图等集成接口。"""
+"""跨模块会展引擎路由：执行历史、进度推进、配额视图、延期改约等集成接口。"""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
-from app.services import exhibition
+from app.services import exhibition, service_for
 
 exhibition_router = APIRouter(prefix="/api/exhibition", tags=["跨模块引擎"])
 
@@ -115,6 +116,78 @@ def dag_validate() -> dict:
 def safety_status(booth_no: str) -> dict:
     """展位安全巡检状态。"""
     return exhibition.check_safety_gate(booth_no)
+
+
+# ---------- 施工延期与验收改约 ----------
+
+class DelayNoticePayload(BaseModel):
+    通知编号: str
+    延期节点: str
+    所属展位: str
+    原计划时间: str
+    延期时长: str
+    延期后时间: str
+    提报班组: str | None = None
+    通知来源: str | None = None
+    备注说明: str | None = None
+
+
+class CompleteItemPayload(BaseModel):
+    checklist_id: int
+
+
+@exhibition_router.post("/delay-notice")
+def create_delay_notice(payload: DelayNoticePayload) -> dict:
+    """登记施工延期通知（同一通知编号重复登记会被服务层拒绝）。"""
+    service = service_for("delay_notice")
+    values = payload.model_dump()
+    entry, errors = service.create_entry(values)
+    if errors:
+        raise HTTPException(status_code=400, detail="；".join(errors))
+    return {"ok": True, "message": "延期通知已登记，等待提报改约", "entry": entry}
+
+
+@exhibition_router.post("/delay-notice/{notice_id}/reschedule")
+def reschedule_by_delay(notice_id: int) -> dict:
+    """提报延期并出具验收改约回执：按延期节点重新发放现场检查时段。
+
+    同一延期通知重投为幂等请求，不会多创建一次预约。
+    """
+    try:
+        result = exhibition.submit_delay_notice(notice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not result["ok"]:
+        raise HTTPException(status_code=400, detail=result["reason"])
+    return result
+
+
+@exhibition_router.get("/appointment/{appointment_id}")
+def get_appointment_detail(appointment_id: int) -> dict:
+    """带班视图：原预约状态、可检查部位、待改约部位和新时段。"""
+    result = exhibition.appointment_detail(appointment_id)
+    if not result["ok"]:
+        raise HTTPException(status_code=404, detail=result["reason"])
+    return result
+
+
+@exhibition_router.post("/appointment/{appointment_id}/signin")
+def signin_appointment(appointment_id: int) -> dict:
+    """带班使用原预约签到（部分改约后仍可签到，全部改约的预约被拒绝）。"""
+    service = service_for("acceptance_appointment")
+    entry, message = service.run_action(appointment_id, "带班签到")
+    if entry is None:
+        raise HTTPException(status_code=400, detail=message)
+    return {"ok": True, "message": message, "entry": entry}
+
+
+@exhibition_router.post("/appointment/{appointment_id}/items/{checklist_id}/complete")
+def complete_appointment_item(appointment_id: int, checklist_id: int) -> dict:
+    """在原预约上完成一个保留检查部位的现场验收签收。"""
+    result = exhibition.complete_appointment_item(appointment_id, checklist_id)
+    if not result["ok"]:
+        raise HTTPException(status_code=400, detail=result["reason"])
+    return result
 
 
 # ---------- 跨模块关联查询路由 ----------

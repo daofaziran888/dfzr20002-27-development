@@ -173,8 +173,8 @@ class TestCrossModuleSnapshot(unittest.TestCase):
         self.assertEqual(len(result.get("designs", [])), 1)
         self.assertEqual(len(result.get("materials", [])), 2)
         self.assertEqual(len(result.get("electricals", [])), 2)
-        self.assertEqual(len(result.get("constructions", [])), 5)
-        self.assertEqual(len(result.get("checklists", [])), 4)
+        self.assertEqual(len(result.get("constructions", [])), 6)
+        self.assertEqual(len(result.get("checklists", [])), 7)
         self.assertGreater(result.get("module_count", 0), 5,
                           "BOOT-A01应有超过5个关联模块")
 
@@ -263,12 +263,12 @@ class TestFullDataFlowChain(unittest.TestCase):
         self.assertLessEqual(circuits_total, design_load,
                             f"回路总功率{circuits_total}kW应≤设计负荷{design_load}kW")
 
-        # 进度节点：5个
-        self.assertEqual(len(snapshot["constructions"]), 5)
+        # 进度节点：6个（含地板铺装）
+        self.assertEqual(len(snapshot["constructions"]), 6)
         self.assertEqual(snapshot["constructions"][0]["节点名称"], "基础结构搭建")
 
-        # 验收清单：4条
-        self.assertEqual(len(snapshot["checklists"]), 4)
+        # 验收清单：BOOT-A01 共7条（新增地板/消防/配电项）
+        self.assertEqual(len(snapshot["checklists"]), 7)
 
         # 安全巡检：1条
         self.assertEqual(len(snapshot["safeties"]), 1)

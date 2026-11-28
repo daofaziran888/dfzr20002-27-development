@@ -20,6 +20,9 @@ from app.services.change_order import ChangeOrderService
 from app.services.schedule import ScheduleService
 from app.services.handover import HandoverService
 from app.services.incident import IncidentService
+from app.services.acceptance_appointment import AcceptanceAppointmentService
+from app.services.delay_notice import DelayNoticeService
+from app.services.reschedule_receipt import RescheduleReceiptService
 
 SERVICES: dict[str, BaseModuleService] = {
     "venue": VenueService(),
@@ -40,6 +43,9 @@ SERVICES: dict[str, BaseModuleService] = {
     "schedule": ScheduleService(),
     "handover": HandoverService(),
     "incident": IncidentService(),
+    "acceptance_appointment": AcceptanceAppointmentService(),
+    "delay_notice": DelayNoticeService(),
+    "reschedule_receipt": RescheduleReceiptService(),
 }
 
 

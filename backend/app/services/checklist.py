@@ -12,7 +12,7 @@ class ChecklistService(BaseModuleService):
     MODULE = "checklist"
     ENTITY = "验收项"
     OPERATION_TERM = "签收验收"
-    LIST_FIELDS = ["验收条目", "验收标准", "负责班组", "完成时间", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["验收条目", "验收标准", "负责班组", "关联节点", "完成时间", "登记编号", "负责人", "生效版本", "备注说明"]
     REQUIRED_FIELDS = ["验收条目", "验收标准", "负责班组", "完成时间"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"签收验收": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
